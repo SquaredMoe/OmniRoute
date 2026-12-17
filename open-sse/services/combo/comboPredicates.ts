@@ -199,6 +199,8 @@ export function hasIdenticalModelErrorStreak(
   const tail = comboErrors.slice(-streak);
   const [first, ...rest] = tail;
   if (first.kind !== "model" || first.status !== 400) return false;
+  // Media support varies by selected transport, even when several targets decline it.
+  if (tail.some((error) => error.code === "unsupported_media_input")) return false;
   return rest.every(
     (e) => e.kind === first.kind && e.status === first.status && e.error === first.error
   );
@@ -399,6 +401,15 @@ const REQUEST_SCOPED_UPSTREAM_ERROR_CODES: Record<string, true> = {
   upstream_request_cancelled: true,
   // Local combo per-target timer (targetTimeoutRunner) — not a connection health signal.
   combo_target_timeout: true,
+  // OmniRoute's own SSE idle-timeout guard (open-sse/utils/stream.ts, STREAM_IDLE_TIMEOUT_MS)
+  // closes the response and surfaces HTTP 504 with this code when the UPSTREAM has gone
+  // quiet longer than the configured idle window. That is a duration cut we impose on
+  // ourselves, not a signal that the provider connection is unhealthy — a long-but-alive
+  // reasoning stream (e.g. Codex effort=max) that simply exceeds the window must not
+  // degrade the whole-provider circuit breaker. See RESILIENCE_GUIDE.md's provider
+  // circuit breaker trip codes (408/500/502/503/504) — 504 is in that set, so without this
+  // exclusion every idle-timeout cut on a 504-tripping provider counts as a real failure.
+  stream_idle_timeout: true,
   // A hedge loser superseded by a sibling target (streamingResponse sentinel) —
   // no failure of the provider or the connection.
   hedge_cancelled: true,
@@ -425,6 +436,11 @@ const REQUEST_SCOPED_UPSTREAM_ERROR_CODES: Record<string, true> = {
   // markAccountUnavailable, the provider breaker, or the #1731/#1731v2 combo
   // skip-marking — in a combo it only skips this one target.
   quota_share_blocked: true,
+  // OUR OWN refusal (src/sse/handlers/chat/revokedCredentialFailover.ts): the opt-in
+  // revokedCredentialFailover setting blocked this account after a sibling was revoked
+  // earlier in the same request. The blocked account was never dialed, so it is not a
+  // connection, model or provider health signal; in a combo it only skips this target.
+  revoked_credential_failover_blocked: true,
   // #18019: missing/unsafe local executor config (see LOCAL_CONFIGURATION_ERROR_CODES).
   ...Object.fromEntries([...LOCAL_CONFIGURATION_ERROR_CODES].map((code) => [code, true])),
 };
