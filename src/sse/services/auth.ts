@@ -1,3 +1,5 @@
+import { shouldAbortFallbackOnCodeBuddyRestriction } from "@omniroute/open-sse/config/providerErrorRules.ts";
+import { selectedAstraCatalog, refreshAstraCatalog } from "./astraInventory.ts";
 import {
   MODEL_UNAVAILABLE_SELECTION,
   type CredentialSelectionOptions,
@@ -29,7 +31,11 @@ import {
 import { isCooldownRetrySkipRefusalsEnabled } from "./cooldownAwareRetry.ts";
 import { isPerAccountCatalogProvider } from "./perAccountCatalogFilter.ts";
 import { describeUpstreamFailure } from "@/shared/utils/upstreamError";
-import { isRequestScopedMisalignmentRefusal } from "@omniroute/open-sse/utils/providerSafety.ts";
+import {
+  isOpenRouterGuardrailCode,
+  isOpenRouterGuardrailRefusalBody,
+  isRequestScopedMisalignmentRefusal,
+} from "@omniroute/open-sse/utils/providerSafety.ts";
 import { isMusePolicyRefusal } from "@omniroute/open-sse/services/musePolicyRefusal.ts";
 import { isAntigravityRequestRefusal } from "@omniroute/open-sse/services/antigravity429Guard.ts";
 import {
@@ -1061,6 +1067,11 @@ async function materializeConnection(
   } = {}
 ) {
   const providerSpecificData = await hydrateConnectionProviderSpecificData(connection);
+  const astra = await selectedAstraCatalog(
+    connection,
+    extra.requestedModel,
+    options.codexClientVersion
+  );
   const apiKeyHealth = providerSpecificData.apiKeyHealth as Record<string, KeyHealth> | undefined;
   if (apiKeyHealth) syncHealthFromDB(connection.id, apiKeyHealth);
   const releaseOAuthSession =
@@ -1095,6 +1106,7 @@ async function materializeConnection(
     quotaWindowThresholds: connection.quotaWindowThresholds ?? null,
     ...(releaseOAuthSession ? { releaseOAuthSession } : {}),
     ...buildAntigravityRoutingFields(extra.routingLease, connection.id, extra.requestedModel),
+    ...astra,
     ...extra,
   };
 }
@@ -1237,6 +1249,24 @@ export async function getProviderCredentials(
   requestedModel: string | null = null,
   options: CredentialSelectionOptions = {}
 ) {
+  // Keep the caller's scope for catalog evidence, even when selection is pinned.
+  const inventoryAllowlist = allowedConnections;
+  // The opt-in changes admission, not the configured step's account identity.
+  // Even a broader explicit allowlist must not permit affinity or quota fallback
+  // to retarget the step to a sibling. Managed leases retain their own policy.
+  const admissionPin =
+    options.comboPinnedSessionAdmission && !options.lease ? options.forcedConnectionId : null;
+  if (admissionPin) {
+    if (allowedConnections && !allowedConnections.includes(admissionPin)) {
+      return buildConnectionRestrictionFailure(
+        provider,
+        1,
+        allowedConnections,
+        options.connectionRestrictionSources
+      );
+    }
+    allowedConnections = [admissionPin];
+  }
   if (isMicrosoftDesignerWebRetiredProviderId(provider)) {
     invalidateManagedLease(options, "AUTHORIZATION_CHANGED");
     log.warn("AUTH", "Retired provider credential selection denied");
@@ -1376,8 +1406,8 @@ export async function getProviderCredentials(
     // connection row; re-materialize them before any filtering reads isModelLocked().
     rehydrateCodexChatgptModelLocks(provider, connections);
     // allowedConnections: restrict to specific connection IDs (from API key policy, #363)
-    if (allowedConnections && allowedConnections.length > 0) {
-      connections = connections.filter((conn) => allowedConnections.includes(conn.id));
+    if (inventoryAllowlist?.length) {
+      connections = connections.filter((conn) => inventoryAllowlist.includes(conn.id));
     }
     // The active, key-scoped pool before any pin narrows it: per-account catalogs (antigravity/agy)
     // judge "does some account list the model" over the whole pool, not just the pinned account.
@@ -1387,6 +1417,9 @@ export async function getProviderCredentials(
       provider === "codex" || resolvedId === "azure-openai"
         ? activeInventoryConnections
         : connections;
+    if (admissionPin) {
+      connections = connections.filter((conn) => conn.id === admissionPin);
+    }
     let explicitProbeKind: "probe" | "suppressed" | "skip" = "skip";
     if (forcedConnectionId && !connections.some((c) => c.id === forcedConnectionId)) {
       const pinnedRaw = await getCachedProviderConnectionById(forcedConnectionId);
@@ -1409,7 +1442,10 @@ export async function getProviderCredentials(
       });
       explicitProbeKind = decision.kind;
       if (decision.kind === "probe" && pinnedRow) {
-        noteExplicitProbe(forcedConnectionId, nowMs);
+        // Opted-in preflight discards its credentials. Only dispatch spends the probe.
+        if (!(admissionPin && options.affinityReadOnly)) {
+          noteExplicitProbe(forcedConnectionId, nowMs);
+        }
         connections = [pinnedRow];
       }
     }
@@ -1698,7 +1734,8 @@ export async function getProviderCredentials(
     const advertisedModelsByConnection = await loadAdvertisedModelsForConnections(
       connections,
       requestedModel,
-      inventoryPoolConnections
+      inventoryPoolConnections,
+      options.codexClientVersion
     );
     // An account the operator pinned for this request (dashboard test) is their call: the inferred
     // per-account inventory must not veto it, or an entitlement Google under-reports is untestable.
@@ -2309,6 +2346,7 @@ export async function getProviderCredentials(
         retryAfterHuman: formatRetryAfter(retryAfter),
         lastError: `All ${provider} accounts are at their new-session routing threshold`,
         lastErrorCode: 503,
+        ...(options.comboPinnedSessionAdmission ? { pinnedSessionAdmissionBlocked: true } : {}),
       };
     }
     const policyValidLeaseCandidates = options._leaseCandidateIds
@@ -2653,6 +2691,7 @@ export async function getProviderCredentials(
         });
       if (options.deferLeaseClaim) {
         return materializeConnection(connection, options, {
+          requestedModel,
           commitSelectionSideEffects,
           selectNextLeaseCandidate,
           selectedByApiKeyPreference,
@@ -2885,6 +2924,7 @@ export async function getProviderCredentialsWithQuotaPreflight(
             isConfiguredCutoff(provider, credentials, resilience.quotaPreflight, windowName),
         }
       );
+      if (preflight.proceed) await refreshAstraCatalog(credentials, connectionId);
     } catch (error) {
       selectedCredentials.releaseOAuthSession?.();
       releaseRoutingLeaseFromCredentials(credentials);
@@ -3130,6 +3170,8 @@ export async function markAccountUnavailable(
     /** Caller is the combo engine — it records its own model-level lockouts. */
     isCombo?: boolean;
     headers?: Headers | Record<string, string> | null;
+    /** Raw upstream headers. Read by the Claude quota-scope decision only, never by retry hints. */
+    quotaScopeHeaders?: Headers | Record<string, string> | null;
     correlationId?: string | null;
     streamOutputEmitted?: boolean;
     isAvalancheRisk?: boolean;
@@ -3171,7 +3213,11 @@ export async function markAccountUnavailable(
       return { shouldFallback: true, cooldownMs: 0 };
 
     // A concurrent cooldown or terminal-state write must not turn this refusal into rotation.
-    if (isRequestScopedMisalignmentRefusal({ status, code: options.structuredError?.code })) {
+    if (
+      isRequestScopedMisalignmentRefusal({ status, code: options.structuredError?.code }) ||
+      isOpenRouterGuardrailCode(status, options.structuredError?.code) ||
+      isOpenRouterGuardrailRefusalBody(status, options.upstreamErrorBody)
+    ) {
       return { shouldFallback: false, cooldownMs: 0 };
     }
 
@@ -3211,6 +3257,43 @@ export async function markAccountUnavailable(
     if (provider === "codex" && !mayWriteCodexConnection(connectionId))
       return { shouldFallback: true, cooldownMs: 0 };
     const backoffLevel = conn?.backoffLevel || 0;
+
+    // #22504: explicit CodeBuddy/Tencent account restriction (11140) disables only
+    // this failing connection (no timed auto-resume) and halts sibling/combo fallback
+    // immediately so unaffected sibling accounts are never touched.
+    if (
+      shouldAbortFallbackOnCodeBuddyRestriction(
+        provider,
+        status,
+        errorText,
+        options.structuredError?.code
+      ) ||
+      (options.upstreamErrorBody !== undefined &&
+        shouldAbortFallbackOnCodeBuddyRestriction(
+          provider,
+          status,
+          options.upstreamErrorBody,
+          options.structuredError?.code
+        ))
+    ) {
+      if (!(await shouldIsolateProbeFailures()) && (!conn || !isTerminalConnectionStatus(conn))) {
+        await updateProviderConnection(connectionId, {
+          testStatus: "banned",
+          isActive: false,
+          rateLimitedUntil: null,
+          backoffLevel: 0,
+          lastErrorType: "account_restricted",
+          lastError: sanitizeErrorMessage(errorText) || "Provider account restricted (11140)",
+          lastErrorAt: new Date().toISOString(),
+          errorCode: status,
+        });
+      }
+      log.warn(
+        "AUTH",
+        `${connectionId.slice(0, 8)} ${provider ?? ""} explicit account restriction (${status}) — halting fallback`
+      );
+      return { shouldFallback: false, cooldownMs: 0 };
+    }
 
     // T06/T10/T36: terminal statuses should not be overwritten by transient cooldown state.
     if (conn && isTerminalConnectionStatus(conn)) {
@@ -3334,7 +3417,14 @@ export async function markAccountUnavailable(
       // A model-scoped Claude quota 429 must not stretch the connection cooldown over sibling
       // models; a cached connection-wide Claude reset outranks the retry hint, as on the main path.
       const claudeScope = longer
-        ? readClaudeScope({ connectionId, provider, status, errorText, model })
+        ? readClaudeScope({
+            connectionId,
+            provider,
+            status,
+            errorText,
+            model,
+            headers: options.quotaScopeHeaders ?? options.headers,
+          })
         : null;
       const extendedMs = claudeScope?.cooldownMs ?? longer?.cooldownMs ?? 0;
       if (
@@ -3628,7 +3718,14 @@ export async function markAccountUnavailable(
     // recordModelLockoutFailure/isModelLocked read isConnectionCoolingDisabled), the
     // Codex child (codex/spark) cooldowns and the rate-limit manager's upstream pauses.
     const disableCooling = connProviderSpecificData.disableCooling === true;
-    const claudeQuotaScope = readClaudeScope({ connectionId, provider, status, errorText, model });
+    const claudeQuotaScope = readClaudeScope({
+      connectionId,
+      provider,
+      status,
+      errorText,
+      model,
+      headers: options.quotaScopeHeaders ?? options.headers,
+    });
     const isModelScopedClaudeQuota = claudeQuotaScope.scope === "model";
     // #18296: headroom-scoped decisions carry no cached reset, so they use the 429's own hint
     // under the operator's maxCooldownMs instead of an uncapped "upstream reset".
@@ -3777,6 +3874,47 @@ export async function markAccountUnavailable(
     }
 
     const modelLockoutOptions = { maxCooldownMs: effectiveProviderProfile?.maxCooldownMs };
+
+    // Alibaba ModelStudio free-tier 403 must drain before the generic model-only lockout so
+    // the drained model list is persisted without losing it to generic quota classification.
+    if (
+      isAlibabaModelStudioProvider(provider) &&
+      status === 403 &&
+      model &&
+      isAlibabaFreeQuotaExhaustedError(errorText) &&
+      getAlibabaBillingMode(connProviderSpecificData) === "free"
+    ) {
+      const persistedProviderSpecificData = mergeAlibabaFreeDrainedModels(
+        connProviderSpecificData,
+        model
+      );
+      await mergeConnectionProviderSpecificData(connectionId, persistedProviderSpecificData);
+      await updateProviderConnection(connectionId, {
+        lastErrorType: "free_quota_exhausted",
+        lastError: `Model ${model} free quota exhausted`,
+        lastErrorAt: new Date().toISOString(),
+        errorCode: status,
+      });
+      rehydrateAlibabaFreeDrainedModelLocks(provider!, connectionId, persistedProviderSpecificData);
+      recordModelLockoutFailure(
+        provider!,
+        connectionId,
+        model!,
+        "free_quota_exhausted",
+        status,
+        0,
+        effectiveProviderProfile,
+        {
+          exactCooldownMs: ALIBABA_FREE_DRAINED_LOCK_MS,
+          maxCooldownMs: ALIBABA_FREE_DRAINED_LOCK_MS,
+        }
+      );
+      log.info(
+        "AUTH",
+        `Alibaba free-tier drain for ${provider}:${model} — model permanently removed from routing (billingMode=free)`
+      );
+      return { shouldFallback: !options.suppressFallback, cooldownMs: 0 };
+    }
     // Same persisted reason the agentrouter 403 model-scope branch hard-codes
     // ("forbidden"): the lock key is the getModelLockKey tuple shared with the
     // combo path, and the declared 1h (same order as that combo lock) is
@@ -3951,52 +4089,11 @@ export async function markAccountUnavailable(
       }
       return { shouldFallback: false, cooldownMs: suppressedCooldownMs };
     }
-    const providerErrorType = classifyProviderError(status, errorText, provider);
+    const providerErrorType = classifyProviderError(status, errorText, provider, undefined, {
+      ...options.structuredError,
+      upstreamBody: options.upstreamErrorBody,
+    });
 
-    if (
-      isAlibabaModelStudioProvider(provider) &&
-      status === 403 &&
-      model &&
-      isAlibabaFreeQuotaExhaustedError(errorText)
-    ) {
-      const billingMode = getAlibabaBillingMode(connProviderSpecificData);
-      if (billingMode === "free") {
-        const persistedProviderSpecificData = mergeAlibabaFreeDrainedModels(
-          connProviderSpecificData,
-          model
-        );
-        await mergeConnectionProviderSpecificData(connectionId, persistedProviderSpecificData);
-        await updateProviderConnection(connectionId, {
-          lastErrorType: "free_quota_exhausted",
-          lastError: `Model ${model} free quota exhausted`,
-          lastErrorAt: new Date().toISOString(),
-          errorCode: status,
-        });
-        rehydrateAlibabaFreeDrainedModelLocks(
-          provider!,
-          connectionId,
-          persistedProviderSpecificData
-        );
-        recordModelLockoutFailure(
-          provider!,
-          connectionId,
-          model!,
-          "free_quota_exhausted",
-          status,
-          0,
-          effectiveProviderProfile,
-          {
-            exactCooldownMs: ALIBABA_FREE_DRAINED_LOCK_MS,
-            maxCooldownMs: ALIBABA_FREE_DRAINED_LOCK_MS,
-          }
-        );
-        log.info(
-          "AUTH",
-          `Alibaba free-tier drain for ${provider}:${model} — model permanently removed from routing (billingMode=free)`
-        );
-        return { shouldFallback: true, cooldownMs: 0 };
-      }
-    }
     if (provider && resolveProviderId(provider) === "grok-web" && status === 403 && model) {
       const lockout = recordModelLockoutFailure(
         provider,
