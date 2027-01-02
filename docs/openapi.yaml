@@ -96,7 +96,7 @@ tags:
     description: Telemetry and token health monitoring
   - name: Agent Skills
     description: >-
-      Agent Skills catalog — 42 SKILL.md files (22 REST API + 20 CLI) for external agents,
+      Agent Skills catalog — SKILL.md files (REST API, CLI and configuration) for external agents,
       MCP clients, and A2A orchestrators to discover OmniRoute capabilities.
   - name: AgentBridge
     description: >-
@@ -4471,7 +4471,8 @@ paths:
         configured yet). Afterwards the write is operator-only: a dashboard session, the local
         CLI, or an instance with login disabled. API keys of any scope and `oma_` access tokens
         are refused with 403. A dashboard session must send `currentPassword` to replace an
-        existing password; the local CLI may reset it without one (recovery path).
+        existing password or to turn login off; the local CLI may do both without one (recovery
+        path).
       requestBody:
         required: true
         content:
@@ -4486,7 +4487,9 @@ paths:
                   minLength: 4
                 currentPassword:
                   type: string
-                  description: Current password; required when a dashboard session changes `password`.
+                  description: >-
+                    Current password; required when a dashboard session changes `password` or sends
+                    `requireLogin: false` while login is on.
       responses:
         "200":
           description: Updated
@@ -4497,7 +4500,8 @@ paths:
         "403":
           description: >-
             Machine credential (API key of any scope, `oma_` access token), or a dashboard
-            session changing the password without the correct `currentPassword`
+            session changing the password or turning login off without the correct
+            `currentPassword`
 
   /api/settings/ip-filter:
     get:
@@ -9024,15 +9028,30 @@ paths:
       summary: Restore a database backup by id
       description: >-
         Replaces the live database with the stored backup named in `backupId`. Operator-only:
-        dashboard session, local CLI, or login disabled.
+        dashboard session, local CLI, or login disabled. A dashboard session also sends the
+        current password when one is set.
+      parameters:
+        - name: x-omniroute-current-password
+          in: header
+          description: >-
+            Current management password, percent-encoded. Needed with a dashboard session when a
+            password is set.
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: Backup restored
+        "401":
+          description: No credential, or a wrong current password
         "403":
           description: >-
             Machine credential refused. Restoring replaces the live database, so it requires
             the dashboard session or the local CLI (or login disabled); API keys of any scope
-            and `oma_` access tokens get 403.
+            and `oma_` access tokens get 403. Also returned, with `code: PASSWORD_REQUIRED`, when
+            a dashboard session does not send the current password.
+        "429":
+          description: Too many wrong passwords; try again after `Retry-After`.
     patch:
       tags: [System]
       summary: Save database backup retention settings
@@ -10040,28 +10059,51 @@ paths:
   /api/policies:
     get:
       tags: [System]
-      summary: List routing policies
+      summary: List identifiers locked out by failed attempts
       responses:
         "200":
-          description: Policy list
+          description: Identifiers that are locked out now
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [lockedIdentifiers]
+                properties:
+                  lockedIdentifiers:
+                    type: array
+                    items:
+                      type: object
+                      required: [identifier, lockedUntil, remainingMs]
+                      properties:
+                        identifier:
+                          type: string
+                        lockedUntil:
+                          type: integer
+                          description: Unix time in milliseconds when the lock ends
+                        remainingMs:
+                          type: integer
     post:
       tags: [System]
-      summary: Create routing policy
+      summary: Unlock a locked-out identifier
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-      responses:
-        "201":
-          description: Created policy
-    delete:
-      tags: [System]
-      summary: Delete routing policy
+              required: [action, identifier]
+              properties:
+                action:
+                  type: string
+                  enum: [unlock]
+                identifier:
+                  type: string
+                  minLength: 1
       responses:
         "200":
-          description: Policy deleted
+          description: Identifier unlocked
+        "400":
+          description: Invalid request body
 
   /api/compliance/audit-log:
     get:
@@ -11176,6 +11218,7 @@ paths:
         `/.well-known/agent.json`; protocol-relative and cross-origin targets are rejected.
         Hop-by-hop, proxy, host, cookie, and forwarding headers supplied in `headers` are
         stripped, while any dashboard cookie on the original request is forwarded separately.
+        The target sees the address of the caller. A redirect is returned, not followed.
         When `requireLogin` is disabled, the management-auth bypass mirrors the runtime setting;
         otherwise a management Bearer credential or dashboard session is required. Failures
         caught after authentication, including request JSON parsing, fetch, and response-body
@@ -11271,7 +11314,7 @@ paths:
       tags: [Agent Skills]
       summary: List agent skills catalog
       description: |
-        Returns the full 42-entry Agent Skills catalog with optional filtering.
+        Returns the full Agent Skills catalog with optional filtering.
         Skills describe how to use OmniRoute's REST API and CLI — they are structured
         SKILL.md documentation files discoverable by external agents, MCP clients, and
         A2A orchestrators.
@@ -11282,8 +11325,8 @@ paths:
           required: false
           schema:
             type: string
-            enum: [api, cli]
-          description: Filter by category (api = REST API skills, cli = CLI skills)
+            enum: [api, cli, config]
+          description: Filter by category (api = REST API skills, cli = CLI skills, config = configuration workflows)
         - name: area
           in: query
           required: false
@@ -11400,7 +11443,7 @@ paths:
       tags: [Agent Skills]
       summary: Get SKILL.md coverage stats
       description: |
-        Returns how many of the 22 API skills and 20 CLI skills have SKILL.md
+        Returns how many API, CLI and configuration skills have SKILL.md
         files on the local filesystem vs the catalog totals.
         Requires management authentication when dashboard login is on.
       responses:
@@ -11420,7 +11463,7 @@ paths:
       x-always-protected: true
       description: |
         Runs the Agent Skills generator which writes `skills/{id}/SKILL.md` for
-        all 42 catalog entries (or a subset via `onlyIds`). Preserves
+        all catalog entries (or a subset via `onlyIds`). Preserves
         `<!-- skill:custom-start --> ... <!-- skill:custom-end -->` blocks.
         **Requires management authentication.**
       security:
@@ -13273,8 +13316,17 @@ paths:
         or the raw bytes with `?filename=`). The upload is checked for SQLite integrity and the
         required OmniRoute tables first. Operator-only: accepts the dashboard session, the
         local CLI credential, or login disabled; API keys of any scope and `oma_` access tokens
-        are refused (403), for the dry run as well.
+        are refused (403), for the dry run as well. A dashboard session also sends the current
+        password when one is set, except for a dry run.
       parameters:
+        - name: x-omniroute-current-password
+          in: header
+          description: >-
+            Current management password, percent-encoded. Needed with a dashboard session when a
+            password is set.
+          required: false
+          schema:
+            type: string
         - name: dryRun
           in: query
           description: >-
@@ -13304,7 +13356,10 @@ paths:
           description: >-
             Machine credential refused. Importing replaces the live database, so it requires
             the dashboard session or the local CLI (or login disabled); API keys of any scope
-            and `oma_` access tokens get 403.
+            and `oma_` access tokens get 403. Also returned, with `code: PASSWORD_REQUIRED`, when
+            a dashboard session does not send the current password.
+        "429":
+          description: Too many wrong passwords; try again after `Retry-After`.
   /api/db/health:
     get:
       tags:
@@ -22168,8 +22223,8 @@ components:
       type: object
       description: >-
         Single entry in the Agent Skills catalog. Describes one OmniRoute REST API surface
-        (category: api) or CLI subcommand group (category: cli) with a canonical ID and a
-        link to its SKILL.md documentation file.
+        (category: api), CLI subcommand group (category: cli) or configuration workflow
+        (category: config) with a canonical ID and a link to its SKILL.md documentation file.
       required: [id, name, description, category, area, rawUrl, githubUrl]
       properties:
         id:
@@ -22190,8 +22245,8 @@ components:
           description: One-paragraph description of what the skill covers
         category:
           type: string
-          enum: [api, cli]
-          description: "api = REST API skill; cli = CLI subcommand skill"
+          enum: [api, cli, config]
+          description: "api = REST API skill; cli = CLI subcommand skill; config = configuration workflow"
         area:
           type: string
           minLength: 1
@@ -22233,9 +22288,9 @@ components:
     SkillCoverage:
       type: object
       description: >-
-        Coverage statistics for the Agent Skills catalog: how many of the 22 REST API
-        skills and 20 CLI skills have generated SKILL.md files on the local filesystem.
-      required: [api, cli, totalSkills, generatedAt]
+        Coverage statistics for the Agent Skills catalog: how many REST API,
+        CLI and configuration skills have generated SKILL.md files on the local filesystem.
+      required: [api, cli, config, totalSkills, generatedAt]
       properties:
         api:
           type: object
@@ -22244,12 +22299,10 @@ components:
             have:
               type: integer
               minimum: 0
-              maximum: 22
               description: Number of API skills with SKILL.md on disk
             total:
               type: integer
-              enum: [22]
-              description: Canonical API skill count (always 22)
+              description: Number of API skills in the catalog
         cli:
           type: object
           required: [have, total]
@@ -22257,17 +22310,25 @@ components:
             have:
               type: integer
               minimum: 0
-              maximum: 20
               description: Number of CLI skills with SKILL.md on disk
             total:
               type: integer
-              enum: [20]
-              description: Canonical CLI skill count (always 20)
+              description: Number of CLI skills in the catalog
+        config:
+          type: object
+          required: [have, total]
+          properties:
+            have:
+              type: integer
+              minimum: 0
+              description: Number of configuration skills with SKILL.md on disk
+            total:
+              type: integer
+              description: Number of configuration skills in the catalog
         totalSkills:
           type: integer
           minimum: 0
-          maximum: 42
-          description: Sum of api.have + cli.have
+          description: Sum of api.have + cli.have + config.have
         generatedAt:
           type: string
           format: date-time

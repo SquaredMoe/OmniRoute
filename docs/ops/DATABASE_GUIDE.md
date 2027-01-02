@@ -439,13 +439,23 @@ The backup file includes:
 omniroute restore pre-migration
 
 # Via API
-curl -X POST http://localhost:20128/api/db-backups/restore \
-  -H "Authorization: Bearer $MANAGEMENT_KEY" \
+curl -X POST http://localhost:20128/api/db-backups \
+  -H "Cookie: auth_token=$DASHBOARD_SESSION" \
   -H "Content-Type: application/json" \
-  -d '{"name": "pre-migration"}'
+  -d '{"backupId": "db_2026-12-31T12-00-00-000Z_manual.sqlite"}'
 ```
 
-> **Warning**: Restore overwrites the entire DB. Stop all clients first.
+> **Warning**: Restore overwrites the entire DB. Stop clients and any other processes using
+> this data directory, including standby instances, before starting a restore or a SQLite
+> backup import. Keep those processes stopped until the operation is complete.
+
+The online restore (`POST /api/db-backups`) and SQLite import (`POST /api/db-backups/import`)
+return HTTP 409 if they detect another connection using the native SQLite database in WAL
+(write-ahead log) mode. This is a best-effort check, not an exclusive lock across the file
+replacement. It can miss a process that has opened the file but has not run its first SQL
+statement, or one that opens the file after the final check. It is not available for non-WAL
+files or the `sql.js` driver. A successful restore or import is not proof that other processes
+were stopped.
 
 ### Automated Backups
 
@@ -646,11 +656,29 @@ mv recovered.db ~/.omniroute/storage.sqlite
 
 ### Scenario 2: Main DB File Corrupted
 
-Restore from backup:
+When OmniRoute cannot read `storage.sqlite`, it renames the file to
+`storage.sqlite.probe-failed-<timestamp>`, stops opening the database, and names that file in the
+error. Nothing is deleted, and no empty database takes its place.
+
+If you have a backup made with `omniroute backup create` or `omniroute backup auto enable`, stop
+OmniRoute and restore it:
 
 ```bash
+omniroute restore --list
 omniroute restore <backup-id>
 ```
+
+Otherwise, use one of the automatic copies that the server keeps in `db_backups/`. The error names
+the newest one that opens and has data. With OmniRoute stopped:
+
+```bash
+cd ~/.omniroute
+rm -f storage.sqlite storage.sqlite-wal storage.sqlite-shm
+cp db_backups/<copy-named-in-the-error> storage.sqlite
+```
+
+Keep the `storage.sqlite.probe-failed-*` file until you have checked your data. To start with an
+empty database instead, move that file to another folder and start OmniRoute.
 
 `omniroute sync pull [outPath]` only downloads a full `.tar.gz` archive from a running server
 (`GET /api/db-backups/exportAll`, operator credential required); it does not restore anything.
@@ -694,7 +722,7 @@ EOF
 # Stop OmniRoute first
 omniroute stop
 
-# Delete the DB file
+# Delete the DB file, and any unreadable one kept as storage.sqlite.probe-failed-*
 rm ~/.omniroute/storage.sqlite*
 
 # Restart (will recreate empty DB)

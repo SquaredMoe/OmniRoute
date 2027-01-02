@@ -6,6 +6,8 @@ import {
   resolveProxyForConnection,
 } from "@/lib/db/settings";
 import { getProxyAssignments, getProxyById } from "@/lib/db/proxies";
+import { REDACTED_SECRET, redactProxyValue } from "@/shared/utils/proxySecrets";
+import { readResolvedProxy } from "@/lib/api/resolvedProxyResponse";
 import {
   clearDispatcherCache,
   isSocks5ProxyEnabled,
@@ -19,43 +21,18 @@ import {
 } from "@/lib/api/errorResponse";
 import type { z } from "zod";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { hasNewAddress, requireAdminForNewAddress } from "@/lib/api/savedCredentialAddress";
 
 const BASE_SUPPORTED_PROXY_TYPES = new Set(["http", "https"]);
 type UpdateProxyConfigInput = z.infer<typeof updateProxyConfigSchema>;
 type ProxyConfigInput = NonNullable<UpdateProxyConfigInput["proxy"]>;
 type ProxyMapInput = Record<string, ProxyConfigInput | null>;
 type ApiRouteError = Error & { status?: number; type?: string };
-/** What a stored secret reads as: the same placeholder the proxy registry route returns. */
-const REDACTED_SECRET = "***";
-const PROXY_SECRET_FIELDS = ["username", "password", "relayAuth"] as const;
 const PROXY_MAP_KEYS = ["providers", "combos", "keys"] as const;
 type JsonObject = Record<string, unknown>;
 
 function isJsonObject(value: unknown): value is JsonObject {
   return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function redactProxyUrl(value: string): string {
-  try {
-    const url = new URL(value);
-    if (!url.username && !url.password) return value;
-    if (url.username) url.username = REDACTED_SECRET;
-    if (url.password) url.password = REDACTED_SECRET;
-    return url.toString();
-  } catch {
-    return value;
-  }
-}
-
-/** A proxy value as this route returns it: every stored credential reads as the placeholder. */
-function redactProxyValue(proxy: unknown): unknown {
-  if (typeof proxy === "string") return redactProxyUrl(proxy);
-  if (!isJsonObject(proxy)) return proxy;
-  const out: JsonObject = { ...proxy };
-  for (const field of PROXY_SECRET_FIELDS) {
-    if (out[field]) out[field] = REDACTED_SECRET;
-  }
-  return out;
 }
 
 /** A proxy config (or a level read) with the credentials of every entry redacted. */
@@ -75,11 +52,13 @@ function redactProxyConfig<T>(config: T): T {
   return out as T;
 }
 
-function storedCredentials(stored: unknown): { username?: unknown; password?: unknown } | null {
+function parseStoredProxy(stored: unknown): JsonObject | null {
   if (typeof stored === "string") {
     try {
       const url = new URL(stored);
       return {
+        host: url.hostname,
+        port: url.port,
         username: decodeURIComponent(url.username),
         password: decodeURIComponent(url.password),
       };
@@ -93,40 +72,54 @@ function storedCredentials(stored: unknown): { username?: unknown; password?: un
 /**
  * A client that sends back what GET returned keeps the stored username and password: the
  * placeholder is replaced by the stored value, or dropped when nothing is stored.
+ * `onNewAddress` runs when a stored value is kept for an entry whose address changed.
  */
-function keepStoredSecrets(incoming: unknown, stored: unknown): unknown {
+function keepStoredSecrets(incoming: unknown, stored: unknown, onNewAddress: () => void): unknown {
   if (!isJsonObject(incoming)) return incoming;
   const out: JsonObject = { ...incoming };
-  const current = storedCredentials(stored);
+  const current = parseStoredProxy(stored);
   for (const field of ["username", "password"] as const) {
     if (out[field] !== REDACTED_SECRET) continue;
-    if (current?.[field]) out[field] = current[field];
-    else delete out[field];
+    if (!current?.[field]) {
+      delete out[field];
+      continue;
+    }
+    out[field] = current[field];
+    // The entry replaces the stored one, so an address field it leaves out is a change too.
+    const { host = null, port = null } = out;
+    if (hasNewAddress(current, { host, port })) onNewAddress();
   }
   return out;
 }
 
-async function withStoredSecrets(body: UpdateProxyConfigInput): Promise<UpdateProxyConfigInput> {
+async function withStoredSecrets(
+  body: UpdateProxyConfigInput
+): Promise<{ body: UpdateProxyConfigInput; newAddress: boolean }> {
   const out: JsonObject = { ...body };
+  let newAddress = false;
+  const keep = (incoming: unknown, stored: unknown) =>
+    keepStoredSecrets(incoming, stored, () => {
+      newAddress = true;
+    });
   if (body.level !== undefined) {
     if (isJsonObject(body.proxy)) {
       const level = typeof body.level === "string" ? body.level : "global";
       const id = typeof body.id === "string" ? body.id : null;
-      out.proxy = keepStoredSecrets(body.proxy, await getProxyForLevel(level, id));
+      out.proxy = keep(body.proxy, await getProxyForLevel(level, id));
     }
-    return out as UpdateProxyConfigInput;
+    return { body: out as UpdateProxyConfigInput, newAddress };
   }
   const current = (await getProxyConfig()) as JsonObject;
-  if (isJsonObject(body.global)) out.global = keepStoredSecrets(body.global, current.global);
+  if (isJsonObject(body.global)) out.global = keep(body.global, current.global);
   for (const key of PROXY_MAP_KEYS) {
     const map = (body as JsonObject)[key];
     if (!isJsonObject(map)) continue;
     const storedMap = isJsonObject(current[key]) ? current[key] : {};
     out[key] = Object.fromEntries(
-      Object.entries(map).map(([id, value]) => [id, keepStoredSecrets(value, storedMap[id])])
+      Object.entries(map).map(([id, value]) => [id, keep(value, storedMap[id])])
     );
   }
-  return out as UpdateProxyConfigInput;
+  return { body: out as UpdateProxyConfigInput, newAddress };
 }
 
 const PROXY_LEVEL_TO_REGISTRY_SCOPE = {
@@ -318,14 +311,6 @@ export async function GET(request: Request) {
   return readProxyConfig(request);
 }
 
-/** Effective proxy of one connection, credentials redacted. */
-async function readResolvedProxy(resolveId: string): Promise<Response> {
-  const result = await resolveProxyForConnection(resolveId);
-  return Response.json(
-    isJsonObject(result) ? { ...result, proxy: redactProxyValue(result.proxy) } : result
-  );
-}
-
 /** Proxy of one level: the registry assignment first, then the legacy config. */
 async function readLevelProxy(level: string, id: string | null): Promise<Response> {
   const proxyData = await getRegistryProxyForLevel(level, id);
@@ -410,7 +395,13 @@ export async function PUT(request: Request) {
       });
     }
     const body = validation.data;
-    const normalizedBody = await withStoredSecrets(normalizeProxyPayload(body));
+    const { body: normalizedBody, newAddress } = await withStoredSecrets(
+      normalizeProxyPayload(body)
+    );
+    if (newAddress) {
+      const scopeError = await requireAdminForNewAddress(request);
+      if (scopeError) return scopeError;
+    }
     const updated = await setProxyConfig(normalizedBody);
     clearDispatcherCache();
     return Response.json(redactProxyConfig(updated));

@@ -3,8 +3,14 @@ import { timingSafeEqual } from "node:crypto";
 import { getLegacyCliTokenSync, getMachineTokenSync } from "../../lib/machineToken";
 import type { PolicyContext } from "./context";
 import { getTrustProxyMode } from "../origin/trustProxyMode";
-import { CLI_TOKEN_HEADER, CLIENT_IP_HEADER, PEER_IP_HEADER, VIA_PROXY_HEADER } from "./headers";
-import { resolveStampedPeer, resolveStampedViaProxy } from "./peerStamp";
+import {
+  CLI_TOKEN_HEADER,
+  CLIENT_IP_HEADER,
+  OWN_PROCESS_HEADER,
+  PEER_IP_HEADER,
+  VIA_PROXY_HEADER,
+} from "./headers";
+import { resolveStampedOwnCall, resolveStampedPeer, resolveStampedViaProxy } from "./peerStamp";
 import { isLoopbackHost, isPrivateLanHost } from "./routeGuard";
 
 /**
@@ -49,8 +55,23 @@ export function isViaProxyRequest(ctx: PolicyContext): boolean {
   );
 }
 
+/**
+ * True when this process sent the request to itself and no code of the app vouched for it (see
+ * OWN_PROCESS_HEADER). The client API keeps its verdict: combos, batches and the bridges call it
+ * over loopback, and it is authorized by API key, not by locality.
+ */
+export function isUnvouchedOwnCall(
+  ctx: Pick<PolicyContext, "request"> & { classification?: { routeClass?: string } }
+): boolean {
+  if (ctx.classification?.routeClass === "CLIENT_API") return false;
+  return resolveStampedOwnCall(
+    ctx.request.headers?.get?.(OWN_PROCESS_HEADER) ?? null,
+    process.env.OMNIROUTE_PEER_STAMP_TOKEN
+  );
+}
+
 export function isLoopbackRequest(ctx: PolicyContext): boolean {
-  if (isViaProxyRequest(ctx)) return false;
+  if (isViaProxyRequest(ctx) || isUnvouchedOwnCall(ctx)) return false;
   const peerAddress = requestPeerAddress(ctx);
   return peerAddress ? isLoopbackHost(peerAddress) : false;
 }
@@ -63,7 +84,7 @@ export function isLoopbackRequest(ctx: PolicyContext): boolean {
 // trusts private proxies and the chain names a private client (see below).
 export function isPrivateLanRequest(ctx: PolicyContext): boolean {
   const peerAddress = requestPeerAddress(ctx);
-  if (!peerAddress) return false;
+  if (!peerAddress || isUnvouchedOwnCall(ctx)) return false;
   if (!isViaProxyRequest(ctx)) return isPrivateLanHost(peerAddress);
   return isPrivateLanClientOfPrivateProxy(ctx, peerAddress);
 }
@@ -85,12 +106,25 @@ export function isPrivateLanRequest(ctx: PolicyContext): boolean {
  */
 function isPrivateLanClientOfPrivateProxy(ctx: PolicyContext, peerAddress: string): boolean {
   if (getTrustProxyMode() !== "private") return false;
-  if (!isLoopbackHost(peerAddress) && !isPrivateLanHost(peerAddress)) return false;
-  if (ctx.request.headers?.get?.("cf-connecting-ip")) return false;
   const client = resolveStampedPeer(
     ctx.request.headers?.get?.(CLIENT_IP_HEADER) ?? null,
     process.env.OMNIROUTE_PEER_STAMP_TOKEN
   );
+  return hopNamesPrivateClient(
+    peerAddress,
+    client,
+    ctx.request.headers?.get?.("cf-connecting-ip") ?? null
+  );
+}
+
+/** The conditions above on one hop, for the policy and for a handler that passes a request on. */
+export function hopNamesPrivateClient(
+  peerAddress: string,
+  client: string | null,
+  cfConnectingIp: string | null
+): boolean {
+  if (!isLoopbackHost(peerAddress) && !isPrivateLanHost(peerAddress)) return false;
+  if (cfConnectingIp) return false;
   if (!client || isLoopbackHost(client)) return false;
   if (comparableIp(client) === comparableIp(peerAddress)) return false;
   return isPrivateLanHost(client);
